@@ -8,6 +8,7 @@ Author: Aziel Eliab. Apache-2.0.
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -63,6 +64,41 @@ def sha256_canon(obj: object) -> str:
 
 def _norm_token(value: object) -> str:
     return str(value or "").strip().lower().replace(" ", "_").replace("-", "_")
+
+
+MESH_BEARER_ENV = "AZBOT_MESH_BEARER"
+ARC_TOKEN_ENV = "AZBOT_ARC_TOKEN"
+
+
+def _presented(value: object) -> str:
+    return str(value or "").strip()
+
+
+def _configured_secret(name: str) -> str:
+    """Operator secret from the environment. Never taken from the request."""
+    return os.environ.get(name, "").strip()
+
+
+def _secrets_match(presented: str, configured: str) -> bool:
+    """Fixed-length compare. Empty values never match."""
+    if not presented or not configured:
+        return False
+    left = hashlib.sha256(presented.encode("utf-8")).digest()
+    right = hashlib.sha256(configured.encode("utf-8")).digest()
+    return hmac.compare_digest(left, right)
+
+
+def _credential_check(presented: object, configured: str) -> dict:
+    """Presence is preliminary. Authorization is a configured-secret match."""
+    token = _presented(presented)
+    secret = _presented(configured)
+    if not token:
+        return {"ok": False, "stage": "absent", "preliminary": True, "authenticated": False}
+    if not secret:
+        return {"ok": False, "stage": "unconfigured", "preliminary": True, "authenticated": False}
+    if not _secrets_match(token, secret):
+        return {"ok": False, "stage": "refused", "preliminary": True, "authenticated": False}
+    return {"ok": True, "stage": "verified", "preliminary": False, "authenticated": True}
 
 
 def _party(label: object) -> str:
@@ -132,21 +168,39 @@ def _probe_fetch(url: str) -> bool:
 
 
 def mesh_post(body: dict | None = None, bearer: str = "", qnm_url: str | None = None, opener: Callable[[str], bool] | None = None) -> dict:
-    """Empty POST refuses. Bearer plus local qnm-node records presence and leaves public radios off."""
+    """Empty POST refuses. A presented bearer is preliminary until it matches AZBOT_MESH_BEARER.
+
+    Nothing configured refuses. A match plus local qnm-node records presence and leaves public radios off.
+    The expected secret is read from the environment only. Request fields cannot supply it.
+    """
     payload = body if isinstance(body, dict) else {}
-    token = str(bearer or payload.get("bearer") or payload.get("token") or "").strip()
+    token = _presented(bearer) or _presented(payload.get("bearer")) or _presented(payload.get("token"))
+    check = _credential_check(token, _configured_secret(MESH_BEARER_ENV))
     base = mesh_get()
     base["ok"] = False
     base["enabled"] = False
     base["radios"] = "off"
-    if not token:
+    base["preliminary"] = check["preliminary"]
+    base["authenticated"] = check["authenticated"]
+    if check["stage"] == "absent":
         base["code"] = "MESH-NEED-BEARER"
         base["message"] = "Empty POST does not enable. Operator bearer required. Remain-OFF #1."
+        return base
+    if check["stage"] == "unconfigured":
+        base["code"] = "MESH-BEARER-UNCONFIGURED"
+        base["message"] = (
+            "Bearer is present. AZBOT_MESH_BEARER is not configured. "
+            "Presence is not authentication. Refusing. Remain-OFF #1."
+        )
+        return base
+    if check["stage"] == "refused":
+        base["code"] = "MESH-BEARER-REFUSED"
+        base["message"] = "Bearer did not match the configured secret. Presence is not authentication. Public radios stay off."
         return base
     if not probe_local_qnm(qnm_url, opener=opener):
         base["code"] = "MESH-NEED-QNM-NODE"
         base["local_presence"] = "off"
-        base["message"] = "Operator bearer is set. Local qnm-node on 127.0.0.1 was not found. Public radios stay off."
+        base["message"] = "Operator bearer verified. Local qnm-node on 127.0.0.1 was not found. Public radios stay off."
         return base
     base["ok"] = True
     base["code"] = "MESH-LOCAL-PRESENCE"
@@ -159,7 +213,12 @@ def mesh_post(body: dict | None = None, bearer: str = "", qnm_url: str | None = 
 
 
 def regate(slug: str, op: str, payload: dict | None = None, arc_token: str = "") -> dict:
-    """Closed-verb re-gate. Five ethics gates stay on AZ-OS. This is not a second door."""
+    """Closed-verb re-gate. Five ethics gates stay on AZ-OS. This is not a second door.
+
+    When arc_required is set, ARC presence is preliminary. The token must match
+    AZBOT_ARC_TOKEN. Unconfigured and wrong tokens refuse. The expected secret
+    is read from the environment only.
+    """
     slug_n = _norm_token(slug).replace("_", "-")
     if slug_n == "az-os":
         slug_n = "azos"
@@ -182,10 +241,20 @@ def regate(slug: str, op: str, payload: dict | None = None, arc_token: str = "")
         refused["code"] = "FG-STUB"
         refused["scope"] = "local-only"
         return refused
-    if body.get("arc_required") and not str(arc_token or "").strip():
-        refused["code"] = "AZOS-NEED-ARC"
-        return refused
-    return {
+    arc_needed = bool(body.get("arc_required"))
+    if arc_needed:
+        check = _credential_check(arc_token, _configured_secret(ARC_TOKEN_ENV))
+        if not check["ok"]:
+            codes = {
+                "absent": "AZOS-NEED-ARC",
+                "unconfigured": "AZOS-ARC-UNCONFIGURED",
+                "refused": "AZOS-ARC-REFUSED",
+            }
+            refused["code"] = codes[check["stage"]]
+            refused["preliminary"] = True
+            refused["authenticated"] = False
+            return refused
+    passed = {
         "ok": True,
         "executed": False,
         "code": "AZOS-REGATE-PASS",
@@ -196,6 +265,10 @@ def regate(slug: str, op: str, payload: dict | None = None, arc_token: str = "")
         "door": "fraggate",
         "note": "Closed-verb pass. Five ethics gates stay on AZ-OS. Next hop is one FragGate call.",
     }
+    if arc_needed:
+        passed["preliminary"] = False
+        passed["authenticated"] = True
+    return passed
 
 
 def package_call(slug: str, op: str, payload: dict | None = None) -> dict:
@@ -333,7 +406,7 @@ def handoff(session: Session, slug: str, op: str, payload: dict | None = None, t
     if not gate["ok"]:
         receipt = _receipt_from(gate, None, "refusal")
         tip = session.append(receipt)
-        return {
+        refused_out = {
             "ok": False,
             "executed": False,
             "code": gate["code"],
@@ -342,6 +415,10 @@ def handoff(session: Session, slug: str, op: str, payload: dict | None = None, t
             "call": call,
             "party_view": session.party_view(),
         }
+        if "preliminary" in gate:
+            refused_out["preliminary"] = gate["preliminary"]
+            refused_out["authenticated"] = gate["authenticated"]
+        return refused_out
     if transport is None:
         remote = {"ok": False, "code": "FG-DRY-RUN", "fixture": True}
         called = False
@@ -357,7 +434,7 @@ def handoff(session: Session, slug: str, op: str, payload: dict | None = None, t
     if remote.get("code"):
         receipt["code"] = remote["code"]
     tip = session.append(receipt)
-    return {
+    done = {
         "ok": bool(remote.get("ok")) and receipt["executed"],
         "executed": receipt["executed"],
         "code": receipt["code"],
@@ -367,6 +444,10 @@ def handoff(session: Session, slug: str, op: str, payload: dict | None = None, t
         "result": remote.get("result"),
         "party_view": session.party_view(),
     }
+    if "authenticated" in gate:
+        done["preliminary"] = gate["preliminary"]
+        done["authenticated"] = gate["authenticated"]
+    return done
 
 
 def fraggate_transport(call: dict, url: str = FRAGGATE_CALL, timeout: float = 20) -> dict:

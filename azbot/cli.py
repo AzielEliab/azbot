@@ -292,9 +292,12 @@ def cmd_mesh(args: argparse.Namespace) -> int:
         payload = mesh_post({}, bearer=getattr(args, "bearer", "") or "")
     else:
         payload = mesh_get()
+    auth_refused = payload.get("code") in {"MESH-BEARER-UNCONFIGURED", "MESH-BEARER-REFUSED"}
     if _wants_json(args):
         _print_json(payload)
-        return 0 if payload.get("code") != "MESH-NEED-QNM-NODE" else 1
+        if auth_refused or payload.get("code") == "MESH-NEED-QNM-NODE":
+            return 1
+        return 0
     if action == "post":
         print(f"Code: {payload['code']}")
         print(f"Enabled: {str(payload['enabled']).lower()}")
@@ -306,7 +309,9 @@ def cmd_mesh(args: argparse.Namespace) -> int:
         print("Cap-7: names-only")
     if payload.get("code") == "MESH-NEED-BEARER":
         print("Next: pass a bearer only with a local qnm-node. GET still never enables.")
-    return 0
+    elif auth_refused:
+        print("Next: set AZBOT_MESH_BEARER and pass that bearer. Presence is not authentication. GET still never enables.")
+    return 1 if auth_refused else 0
 
 
 def cmd_session(args: argparse.Namespace) -> int:
@@ -407,7 +412,7 @@ def cmd_session(args: argparse.Namespace) -> int:
         else:
             print("Door: packaged locally. Engine not called.")
         print("Rewrite: refused")
-    if result["code"] in {"AZOS-REFUSED", "REFUSED", "FG-STUB", "ROLLBACK-REFUSED", "AZOS-NEED-ARC"}:
+    if result["code"] in {"AZOS-REFUSED", "REFUSED", "FG-STUB", "ROLLBACK-REFUSED", "AZOS-NEED-ARC", "AZOS-ARC-UNCONFIGURED", "AZOS-ARC-REFUSED"}:
         return 2
     if getattr(args, "call", False) and not result["executed"]:
         return 1
@@ -507,8 +512,8 @@ Author: Aziel Eliab
     mesh_p.set_defaults(fn=cmd_mesh, mesh_cmd="get")
     mesh_sub = mesh_p.add_subparsers(dest="mesh_cmd", metavar="<action>")
     mesh_sub.add_parser("get", parents=[json_flag], help="Read mesh status. Does not enable.").set_defaults(fn=cmd_mesh)
-    mesh_post_p = mesh_sub.add_parser("post", parents=[json_flag], help="Empty POST unless --bearer is set.")
-    mesh_post_p.add_argument("--bearer", default="", help="Operator bearer. Not written to disk.")
+    mesh_post_p = mesh_sub.add_parser("post", parents=[json_flag], help="POST checks --bearer against AZBOT_MESH_BEARER.")
+    mesh_post_p.add_argument("--bearer", default="", help="Operator bearer. Checked against AZBOT_MESH_BEARER. Not written to disk.")
     mesh_post_p.set_defaults(fn=cmd_mesh)
 
     session_p = sub.add_parser(

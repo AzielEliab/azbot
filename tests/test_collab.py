@@ -68,24 +68,29 @@ def test_empty_post_needs_bearer_and_does_not_probe() -> None:
     assert "bearer" not in post
 
 
-def test_bearer_without_loopback_qnm_stays_off() -> None:
+def test_bearer_without_loopback_qnm_stays_off(monkeypatch: pytest.MonkeyPatch) -> None:
     called = {"n": 0}
 
     def opener(_url: str) -> bool:
         called["n"] += 1
         return True
 
+    monkeypatch.setenv("AZBOT_MESH_BEARER", "op-token")
     off = mesh_post({"bearer": "op-token"}, qnm_url="https://example.invalid/mesh", opener=opener)
     assert off["code"] == "MESH-NEED-QNM-NODE"
+    assert off["authenticated"] is True
     assert off["enabled"] is False
     assert called["n"] == 0
     assert probe_local_qnm("http://10.1.1.1:1", opener=opener) is False
     assert called["n"] == 0
 
 
-def test_bearer_and_local_qnm_is_presence_not_radio() -> None:
+def test_bearer_and_local_qnm_is_presence_not_radio(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AZBOT_MESH_BEARER", "op-token")
     post = mesh_post({"bearer": "op-token"}, qnm_url="http://127.0.0.1:9/health", opener=lambda _url: True)
     assert post["code"] == "MESH-LOCAL-PRESENCE"
+    assert post["authenticated"] is True
+    assert post["preliminary"] is False
     assert post["enabled"] is False
     assert post["public_radios"] == "off"
     assert post["local_presence"] == "operator-gated"
@@ -93,6 +98,107 @@ def test_bearer_and_local_qnm_is_presence_not_radio() -> None:
     assert post["radio_phy_live"] is False
     assert post["qnm_node"] == "127.0.0.1"
     assert "op-token" not in json.dumps(post)
+
+
+def test_arbitrary_bearer_and_arc_cannot_authorize(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+    """SEC-041: presence is preliminary. An arbitrary token does not authorize."""
+    monkeypatch.delenv("AZBOT_MESH_BEARER", raising=False)
+    monkeypatch.delenv("AZBOT_ARC_TOKEN", raising=False)
+    called = {"n": 0}
+
+    def opener(_url: str) -> bool:
+        called["n"] += 1
+        return True
+
+    unconfigured = mesh_post(
+        {
+            "bearer": "arbitrary-token",
+            "token": "arbitrary-token",
+            "secret": "arbitrary-token",
+            "AZBOT_MESH_BEARER": "arbitrary-token",
+        },
+        qnm_url="http://127.0.0.1:9/health",
+        opener=opener,
+    )
+    assert unconfigured["ok"] is False
+    assert unconfigured["enabled"] is False
+    assert unconfigured["code"] == "MESH-BEARER-UNCONFIGURED"
+    assert unconfigured["authenticated"] is False
+    assert unconfigured["preliminary"] is True
+    assert unconfigured["radios"] == "off"
+    assert called["n"] == 0
+    assert "arbitrary-token" not in json.dumps(unconfigured)
+
+    monkeypatch.setenv("AZBOT_MESH_BEARER", "configured-secret")
+    wrong = mesh_post({"bearer": "arbitrary-token"}, qnm_url="http://127.0.0.1:9/health", opener=opener)
+    assert wrong["code"] == "MESH-BEARER-REFUSED"
+    assert wrong["ok"] is False
+    assert wrong["authenticated"] is False
+    assert wrong["preliminary"] is True
+    assert wrong["enabled"] is False
+    assert called["n"] == 0
+    prefix = mesh_post({"bearer": "configured"}, qnm_url="http://127.0.0.1:9/health", opener=opener)
+    assert prefix["code"] == "MESH-BEARER-REFUSED"
+    assert called["n"] == 0
+
+    source = (ROOT / "azbot/collab.py").read_text(encoding="utf-8")
+    assert "compare_digest" in source
+
+    bare = regate(
+        "azclce",
+        "score",
+        {"arc_required": True, "arc_token": "arbitrary-arc", "secret": "arbitrary-arc"},
+        arc_token="arbitrary-arc",
+    )
+    assert bare["ok"] is False
+    assert bare["executed"] is False
+    assert bare["code"] == "AZOS-ARC-UNCONFIGURED"
+    assert bare["authenticated"] is False
+    assert bare["preliminary"] is True
+
+    monkeypatch.setenv("AZBOT_ARC_TOKEN", "configured-arc")
+    mismatch = regate("azclce", "score", {"arc_required": True}, arc_token="arbitrary-arc")
+    assert mismatch["ok"] is False
+    assert mismatch["code"] == "AZOS-ARC-REFUSED"
+    assert mismatch["authenticated"] is False
+    matched = regate("azclce", "score", {"arc_required": True}, arc_token="configured-arc")
+    assert matched["ok"] is True
+    assert matched["executed"] is False
+    assert matched["authenticated"] is True
+    assert matched["preliminary"] is False
+    assert "configured-arc" not in json.dumps(matched)
+
+    def transport(_call: dict) -> dict:
+        called["n"] += 1
+        return {"ok": True, "code": "FG-OK", "receipt": {"sha256": "ab" * 32}, "engine_digest": "eng"}
+
+    session = open_session(["human-a", "human-b"], session_id="sec041")
+    monkeypatch.delenv("AZBOT_ARC_TOKEN", raising=False)
+    blocked = handoff(session, "azclce", "score", {"arc_required": True}, transport, arc_token="arbitrary-arc")
+    assert blocked["transport_called"] is False
+    assert blocked["executed"] is False
+    assert blocked["ok"] is False
+    assert blocked["preliminary"] is True
+    assert blocked["authenticated"] is False
+    assert called["n"] == 0
+
+    monkeypatch.setenv("AZBOT_ARC_TOKEN", "configured-arc")
+    allowed = handoff(session, "azclce", "score", {"arc_required": True}, transport, arc_token="configured-arc")
+    assert allowed["transport_called"] is True
+    assert allowed["authenticated"] is True
+    assert allowed["preliminary"] is False
+    assert "configured-arc" not in json.dumps(allowed["call"])
+    assert called["n"] == 1
+    still = regate("azclce", "score", {})
+    assert still["ok"] is True
+
+    monkeypatch.delenv("AZBOT_MESH_BEARER", raising=False)
+    assert main(["mesh", "post", "--bearer", "arbitrary-token", "--json"]) == 1
+    cli_post = json.loads(capsys.readouterr().out)
+    assert cli_post["code"] == "MESH-BEARER-UNCONFIGURED"
+    assert cli_post["enabled"] is False
+    assert cli_post["authenticated"] is False
+    assert "arbitrary-token" not in json.dumps(cli_post)
 
 
 def test_refused_verbs_do_not_call_transport() -> None:
