@@ -151,7 +151,7 @@ def cmd_skill(args: argparse.Namespace) -> int:
                 print(f"No file at {args.path}.\nTry: azbot skill import PATH", file=sys.stderr)
             return 2
         try:
-            imported = import_skill(path)
+            imported = import_skill(path, overwrite=bool(getattr(args, "overwrite", False)))
         except (OSError, ValueError) as exc:
             if as_json:
                 _print_json({"ok": False, "error": str(exc)})
@@ -480,6 +480,11 @@ Author: Aziel Eliab
         description="Copy a SKILL.md into skills/<slug>/.",
     )
     imp_p.add_argument("path", help="Path to a SKILL.md file")
+    imp_p.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="Replace an existing skill with the same slug (refused by default)",
+    )
 
     exp_p = skill_sub.add_parser(
         "export",
