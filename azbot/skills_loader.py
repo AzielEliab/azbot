@@ -5,9 +5,12 @@ Execution is local operator instructions.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -173,7 +176,14 @@ def get_skill(name: str, root: Path | None = None) -> Skill:
     raise KeyError(f"skill not found: {name}")
 
 
-def import_skill(src: Path, root: Path | None = None) -> Skill:
+PROVENANCE_FILE = "PROVENANCE.json"
+
+
+class SkillCollisionError(FileExistsError):
+    """AUD-085: an import would overwrite an existing skill and overwrite was not requested."""
+
+
+def import_skill(src: Path, root: Path | None = None, *, overwrite: bool = False) -> Skill:
     src = Path(src).expanduser().resolve()
     if src.name != "SKILL.md" and src.suffix.lower() not in {".md", ".markdown"}:
         # still allow any markdown file that has frontmatter
@@ -183,14 +193,44 @@ def import_skill(src: Path, root: Path | None = None) -> Skill:
         raise ValueError("SKILL.md needs YAML frontmatter with name and description")
     dest_root = Path(root).resolve() if root is not None else find_root()
     dest_dir = dest_root / "skills" / skill.slug
-    dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / "SKILL.md"
-    if src.resolve() != dest.resolve():
+    same_file = dest.exists() and src.resolve() == dest.resolve()
+    # AUD-085: refuse to silently overwrite an existing skill with the same slug.
+    if dest.exists() and not same_file and not overwrite:
+        raise SkillCollisionError(
+            f"skill '{skill.slug}' already exists at {dest}. Refusing to overwrite it. "
+            "Pass overwrite=True (CLI: --overwrite) to replace it explicitly."
+        )
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    replaced = dest.exists() and not same_file
+    if not same_file:
         shutil.copy2(src, dest)
     imported = parse_skill_md(dest, source="skills")
     if imported is None:
         raise ValueError("imported SKILL.md is missing name or description")
+    if not same_file:
+        # AUD-085: record untrusted import provenance beside the skill (sidecar; SKILL.md bytes unchanged).
+        provenance = {
+            "schema": "azbot-skill-provenance-1",
+            "slug": skill.slug,
+            "trust": "untrusted-import",
+            "imported_from": src.name,
+            "source_sha256": hashlib.sha256(src.read_bytes()).hexdigest(),
+            "imported_at": datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+            "replaced_existing": bool(replaced),
+        }
+        (dest_dir / PROVENANCE_FILE).write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return imported
+
+
+def skill_provenance(skill_dir: Path) -> dict | None:
+    """Return the recorded import provenance for a skill directory, or None."""
+    path = Path(skill_dir) / PROVENANCE_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def export_skill(name: str, dest: Path | None = None, root: Path | None = None) -> Path | str:
